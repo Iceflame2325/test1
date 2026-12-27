@@ -1,0 +1,25 @@
+name: Copy exact iPhone branch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Copy branch
+        run: |
+          git clone --branch iphone18-2-24a446 --single-branch \
+            https://github.com/sourabhbeni/Terminus-upstream.git source
+
+          cd source
+          git remote remove origin
+          git branch -M main
+          git remote add target \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+
+          git push --force target main
