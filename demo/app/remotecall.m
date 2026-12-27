@@ -2006,70 +2006,6 @@ static uint64_t rc_msg(rc_session *s, uint64_t recv, const char *sel,
     return r;
 }
 
-static uint64_t rc_msg0(rc_session *s, uint64_t recv, const char *sel)
-{
-    return rc_msg(s, recv, sel, 0, 0, 0, 0, 0);
-}
-
-// SpringBoard-private classes are not present in the demo app's Objective-C
-// runtime.  Resolve them by calling objc_getClass in the target process.  The
-// demo already uses shared-cache function addresses for objc_msgSend, malloc,
-// setjmp, etc., so objc_getClass follows the same mechanism.
-static uint64_t rc_remote_class(rc_session *s, uint64_t objcGetClassFn,
-                                uint64_t remoteName)
-{
-    if (!objcGetClassFn || !remoteName) return 0;
-    uint64_t args[1] = { remoteName };
-    return rc_session_call(s, objcGetClassFn, args, 1, 8000);
-}
-
-static BOOL rc_is_kind_of(rc_session *s, uint64_t object, uint64_t cls)
-{
-    if (!object || !cls) return NO;
-    return rc_msg(s, object, "isKindOfClass:", 1, cls, 0, 0, 0) != 0;
-}
-
-static void rc_collect_icon_list(rc_session *s, uint64_t list,
-                                 uint64_t sbIconViewCls, uint64_t iconArray,
-                                 uint64_t *seen, int *seenCount)
-{
-    if (!list || !sbIconViewCls || !iconArray || !seen || !seenCount) return;
-
-    uint64_t subviews = rc_msg0(s, list, "subviews");
-    uint64_t count = subviews ? rc_msg0(s, subviews, "count") : 0;
-    if (!subviews || count > 128) return;
-
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t view = rc_msg(s, subviews, "objectAtIndex:", 1, i, 0, 0, 0);
-        if (!view || !rc_is_kind_of(s, view, sbIconViewCls)) continue;
-
-        BOOL duplicate = NO;
-        for (int j = 0; j < *seenCount; j++) {
-            if (seen[j] == view) {
-                duplicate = YES;
-                break;
-            }
-        }
-        if (duplicate || *seenCount >= 128) continue;
-
-        seen[(*seenCount)++] = view;
-        rc_msg(s, iconArray, "addObject:", 1, view, 0, 0, 0);
-    }
-}
-
-// rc_session_call preserves d0 across the exception round trip.  This is the
-// same trick used by the existing overlay demo for CGFloat/CFTimeInterval
-// setters: atof() loads the desired double, then objc_msgSend is invoked with
-// no integer argument for the floating-point parameter.
-static void rc_set_remote_double(rc_session *s, uint64_t atofFn,
-                                 uint64_t remoteString, uint64_t object,
-                                 const char *selector)
-{
-    if (!atofFn || !remoteString || !object) return;
-    rc_session_call(s, atofFn, (uint64_t[]){ remoteString }, 1, 8000);
-    rc_msg0(s, object, selector);
-}
-
 // --- SpringBoard overlay demo ----------------------------------------------
 //
 // Argument data is planted with setjmp(): the exception reply controls
@@ -2232,37 +2168,58 @@ int rc_run(void (^progress)(NSInteger stage))
         return -1;
     }
 
+    // Shared-cache constants/classes.  The linear timing function name is a
+    // CFString object in the shared cache, valid in the target too.
+    void *linearSym = dlsym(RTLD_DEFAULT, "kCAMediaTimingFunctionLinear");
+    uint64_t linearName = linearSym ? *(uint64_t *)linearSym : 0;
+
     uint64_t appCls = rc_nsclass("UIApplication");
     uint64_t winCls = rc_nsclass("UIWindow");
-    if (!appCls || !winCls) {
+    uint64_t imgCls = rc_nsclass("UIImage");
+    uint64_t ivCls = rc_nsclass("UIImageView");
+    uint64_t cfgCls = rc_nsclass("UIImageSymbolConfiguration");
+    uint64_t strCls = rc_nsclass("NSString");
+    uint64_t numCls = rc_nsclass("NSNumber");
+    uint64_t animCls = rc_nsclass("CABasicAnimation");
+    uint64_t timingCls = rc_nsclass("CAMediaTimingFunction");
+    if (!appCls || !winCls || !imgCls || !ivCls || !strCls || !numCls ||
+        !animCls) {
         NSLog(@"[rc] demo: class resolution failed");
         return -1;
     }
 
-    // String table for the target-side icon/physics setup.  These strings are
-    // planted in SpringBoard's scratch allocation during phase 1.
+    // String table: the @2x logo's absolute path plus animation keys.
+    NSString *imgPath =
+        [[NSBundle mainBundle] pathForResource:@"revealer_squircle"
+                                        ofType:@"png"];
+    if (!imgPath.length) {
+        NSLog(@"[rc] demo: revealer_squircle.png missing from the app bundle");
+        return -1;
+    }
     char table[RC_TABLE_MAX] = {0};
     size_t len = 0;
-
-    size_t offClsCtrl = len;
-    strcpy(table + len, "SBIconController"); len += sizeof("SBIconController");
-    size_t offClsIconView = len;
-    strcpy(table + len, "SBIconView"); len += sizeof("SBIconView");
-    size_t offElasticity = len;
-    strcpy(table + len, "0.72"); len += sizeof("0.72");
-    size_t offFriction = len;
-    strcpy(table + len, "0.42"); len += sizeof("0.42");
-    size_t offResistance = len;
-    strcpy(table + len, "0.18"); len += sizeof("0.18");
-    size_t offDensity = len;
-    strcpy(table + len, "1.0"); len += sizeof("1.0");
-    size_t offGravity = len;
-    strcpy(table + len, "1.0"); len += sizeof("1.0");
-    size_t offGravityAngle = len;
-    strcpy(table + len, "1.57079632679"); len += sizeof("1.57079632679");
+    const char *path = imgPath.fileSystemRepresentation;
+    size_t pathLen = strlen(path) + 1;
+    if (pathLen >= RC_TABLE_MAX) return -1;
+    memcpy(table, path, pathLen);
+    len = pathLen;
+    size_t offKeyX = len;
+    strcpy(table + len, "position.x"); len += sizeof("position.x");
+    size_t offKeyY = len;
+    strcpy(table + len, "position.y"); len += sizeof("position.y");
+    size_t offKeyBX = len;
+    strcpy(table + len, "x"); len += sizeof("x");
+    size_t offKeyBY = len;
+    strcpy(table + len, "y"); len += sizeof("y");
+    size_t offDurX = len;
+    strcpy(table + len, "2.4"); len += sizeof("2.4");
+    size_t offDurY = len;
+    strcpy(table + len, "3.2"); len += sizeof("3.2");
+    size_t offStar = len;
+    strcpy(table + len, "star.fill"); len += sizeof("star.fill");
     if (len > RC_TABLE_MAX) return -1;
     int spills = (int)((len + RC_SPILL_BYTES - 1) / RC_SPILL_BYTES);
-    NSLog(@"[rc] demo: gravity table=%zu bytes spills=%d", len, spills);
+    NSLog(@"[rc] demo: table=%zu bytes spills=%d path=%s", len, spills, path);
 
     rc_session s;
     if (!rc_session_start(&s, thread, tro, task)) {
@@ -2305,148 +2262,7 @@ int rc_run(void (^progress)(NSInteger stage))
     if (!rc_session_resume(&s)) goto out;
     if (progress) progress(2);
 
-    // ---- phase 2/3: Gravity Lite-style icon physics ----------------------
-    {
-        uint64_t objcGetClassFn =
-            (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "objc_getClass");
-        uint64_t setAssocFn =
-            (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "objc_setAssociatedObject");
-        uint64_t getAssocFn =
-            (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "objc_getAssociatedObject");
-        uint64_t sbIconCtrlCls = rc_remote_class(&s, objcGetClassFn,
-                                                 buf + offClsCtrl);
-        uint64_t sbIconViewCls = rc_remote_class(&s, objcGetClassFn,
-                                                 buf + offClsIconView);
-        uint64_t arrayCls = rc_nsclass("NSMutableArray");
-        uint64_t animatorCls = rc_nsclass("UIDynamicAnimator");
-        uint64_t gravityCls = rc_nsclass("UIGravityBehavior");
-        uint64_t collisionCls = rc_nsclass("UICollisionBehavior");
-        uint64_t itemBehaviorCls = rc_nsclass("UIDynamicItemBehavior");
-        if (!objcGetClassFn || !setAssocFn || !getAssocFn || !sbIconCtrlCls ||
-            !sbIconViewCls || !arrayCls || !animatorCls || !gravityCls ||
-            !collisionCls || !itemBehaviorCls) {
-            NSLog(@"[rc] gravity: required class/function resolution failed");
-            goto out;
-        }
-
-        uint64_t iconController =
-            rc_msg0(&s, sbIconCtrlCls, "sharedInstanceIfExists");
-        if (!iconController) {
-            iconController = rc_msg0(&s, sbIconCtrlCls,
-                                     "sharedInstanceForMainDisplayIfExists");
-        }
-        if (!iconController) iconController = rc_msg0(&s, sbIconCtrlCls,
-                                                       "sharedInstance");
-        if (!iconController) goto out;
-
-        uint64_t iconManager = rc_msg0(&s, iconController, "iconManager");
-        uint64_t rootFolderController = iconManager ?
-            rc_msg0(&s, iconManager, "rootFolderController") : 0;
-        if (!rootFolderController) {
-            rootFolderController = rc_msg0(&s, iconController,
-                                           "rootFolderController");
-        }
-        uint64_t rootFolderView = rootFolderController ?
-            rc_msg0(&s, rootFolderController, "rootFolderView") : 0;
-        if (!rootFolderView && iconManager) {
-            rootFolderView = rc_msg0(&s, iconManager, "rootFolderView");
-        }
-        if (!rootFolderView) goto out;
-
-        uint64_t currentList =
-            rc_msg0(&s, rootFolderView, "currentIconListView");
-        uint64_t dockList = rc_msg0(&s, rootFolderView, "dockListView");
-        if (!dockList && iconManager) {
-            dockList = rc_msg0(&s, iconManager, "dockListView");
-        }
-        if (!currentList) {
-            currentList = rc_msg0(&s, iconController, "currentRootIconList");
-        }
-        NSLog(@"[rc] gravity: root=%#llx page=%#llx dock=%#llx",
-              rootFolderView, currentList, dockList);
-        if (!currentList && !dockList) goto out;
-
-        // The SBIconController class pointer is a stable target-side key.
-        // This lets a later app launch toggle the same animator off.
-        uint64_t assocArgs[2] = { rootFolderView, sbIconCtrlCls };
-        uint64_t oldAnimator =
-            rc_session_call(&s, getAssocFn, assocArgs, 2, 8000);
-        if (oldAnimator) {
-            NSLog(@"[rc] gravity: restoring animator=%#llx", oldAnimator);
-            rc_msg0(&s, oldAnimator, "removeAllBehaviors");
-            if (currentList) rc_msg0(&s, currentList, "layoutIconsNow");
-            if (dockList) rc_msg0(&s, dockList, "layoutIconsNow");
-            uint64_t clearArgs[4] = { rootFolderView, sbIconCtrlCls, 0, 1 };
-            rc_session_call(&s, setAssocFn, clearArgs, 4, 8000);
-            ok = 1;
-            if (progress) progress(3);
-            NSLog(@"[rc] gravity: restored icon layout");
-            goto out;
-        }
-
-        uint64_t iconArray = rc_msg0(&s, arrayCls, "array");
-        if (!iconArray) goto out;
-        uint64_t seen[128] = {0};
-        int iconCount = 0;
-        rc_collect_icon_list(&s, currentList, sbIconViewCls, iconArray,
-                             seen, &iconCount);
-        rc_collect_icon_list(&s, dockList, sbIconViewCls, iconArray,
-                             seen, &iconCount);
-        NSLog(@"[rc] gravity: collected %d icon views", iconCount);
-        if (iconCount == 0) goto out;
-        if (progress) progress(3);
-
-        // UIKit owns the physics update loop.  We only construct the native
-        // animator and behaviors over RemoteCall, then retain the animator in
-        // SpringBoard so it remains alive after this session ends.
-        uint64_t animator = rc_msg0(&s, animatorCls, "alloc");
-        animator = animator ? rc_msg(&s, animator,
-                                     "initWithReferenceView:", 1,
-                                     rootFolderView, 0, 0, 0) : 0;
-        uint64_t gravity = rc_msg0(&s, gravityCls, "alloc");
-        gravity = gravity ? rc_msg(&s, gravity, "initWithItems:", 1,
-                                   iconArray, 0, 0, 0) : 0;
-        uint64_t collision = rc_msg0(&s, collisionCls, "alloc");
-        collision = collision ? rc_msg(&s, collision, "initWithItems:", 1,
-                                       iconArray, 0, 0, 0) : 0;
-        uint64_t itemBehavior = rc_msg0(&s, itemBehaviorCls, "alloc");
-        itemBehavior = itemBehavior ? rc_msg(&s, itemBehavior,
-                                             "initWithItems:", 1,
-                                             iconArray, 0, 0, 0) : 0;
-        if (!animator || !gravity || !collision || !itemBehavior) {
-            NSLog(@"[rc] gravity: failed to create dynamics objects");
-            goto out;
-        }
-
-        rc_set_remote_double(&s, atofFn, buf + offGravityAngle, gravity,
-                             "setAngle:");
-        rc_set_remote_double(&s, atofFn, buf + offGravity, gravity,
-                             "setMagnitude:");
-        rc_set_remote_double(&s, atofFn, buf + offElasticity, itemBehavior,
-                             "setElasticity:");
-        rc_set_remote_double(&s, atofFn, buf + offFriction, itemBehavior,
-                             "setFriction:");
-        rc_set_remote_double(&s, atofFn, buf + offResistance, itemBehavior,
-                             "setResistance:");
-        rc_set_remote_double(&s, atofFn, buf + offDensity, itemBehavior,
-                             "setDensity:");
-        rc_msg(&s, itemBehavior, "setAllowsRotation:", 1, 1, 0, 0, 0);
-        rc_msg(&s, collision, "setTranslatesReferenceBoundsIntoBoundary:",
-               1, 1, 0, 0, 0);
-
-        rc_msg(&s, animator, "addBehavior:", 1, itemBehavior, 0, 0, 0);
-        rc_msg(&s, animator, "addBehavior:", 1, collision, 0, 0, 0);
-        rc_msg(&s, animator, "addBehavior:", 1, gravity, 0, 0, 0);
-
-        uint64_t keepArgs[4] = { rootFolderView, sbIconCtrlCls, animator, 1 };
-        rc_session_call(&s, setAssocFn, keepArgs, 4, 8000);
-        ok = 1;
-        NSLog(@"[rc] gravity: installed animator=%#llx icons=%d", animator,
-              iconCount);
-    }
-
-#if 0
-    // ---- old image-view overlay implementation ---------------------------
+    // ---- phase 2: image view ----
     uint64_t pathStr = rc_msg(&s, strCls, "stringWithUTF8String:", 1,
                               buf, 0, 0, 0);
     uint64_t img = pathStr ?
@@ -2547,7 +2363,6 @@ int rc_run(void (^progress)(NSInteger stage))
     rc_msg(&s, win, "setHidden:", 1, 0, 0, 0, 0);
     ok = 1;
     NSLog(@"[rc] demo: overlay installed win=%#llx iv=%#llx", win, iv);
-#endif
 
 out:
     if (s.exPort) {
