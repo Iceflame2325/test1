@@ -1,0 +1,46 @@
+workflows:
+  demo-ios:
+    name: Build Demo IPA
+    instance_type: mac_mini_m2
+    max_runtime: 60
+
+    environment:
+      xcode: latest          # project needs Xcode 27.x (iOS 27.0 deployment target)
+
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_runs: true
+
+    scripts:
+      - name: Build Demo.app (unsigned)
+        script: |
+          set -e
+          xcodebuild \
+            -project "demo/Demo.xcodeproj" \
+            -scheme "Demo" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/derived_data" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package .ipa
+        script: |
+          set -e
+          APP="$CM_BUILD_DIR/derived_data/Build/Products/Release-iphoneos/Demo.app"
+          test -d "$APP"
+          rm -rf Payload Demo.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Demo.ipa Payload
+
+    artifacts:
+      - Demo.ipa
